@@ -44,6 +44,8 @@ Stdlib only. Python 3.11+.
 """
 from __future__ import annotations
 
+import urllib.parse
+
 SLOT_ENV = {
     "api_key_1": "API_ARCHITECT_API_KEY_1",
     "api_key_2": "API_ARCHITECT_API_KEY_2",
@@ -65,6 +67,32 @@ _ABSENT_CLASS_HINTS = ("keyerror", "missing", "notfound", "not_found", "absent",
 def slot_env_name(slot) -> str | None:
     """Config-schema secret slot -> its env-var name; anything else -> None."""
     return SLOT_ENV.get(str(slot or ""))
+
+
+def slot_host_key(slot) -> str | None:
+    """Config-schema secret slot -> the OWNER-ONLY host setting that scopes it."""
+    slot = str(slot or "")
+    return slot + "_host" if slot in SLOT_ENV else None
+
+
+def normalize_host(value) -> str:
+    """Owner-entered host (or URL) -> bare lowercase hostname; '' when unusable.
+
+    Only a hostname can approve a credential's destination (catalog review,
+    2026-11-10): accept 'api.example.com', 'https://api.example.com/v1' or
+    'api.example.com:8443' and reduce all three to 'api.example.com'. A value
+    that does not parse to a hostname refuses ('' ) rather than guessing.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "//" + text.lstrip("/")
+    try:
+        hostname = urllib.parse.urlsplit(text).hostname or ""
+    except ValueError:
+        return ""
+    return hostname.strip().lower().rstrip(".")
 
 
 def resolve_secret(slot) -> tuple[str | None, str]:

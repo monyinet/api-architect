@@ -184,9 +184,16 @@ def execute(
     timeout_s: int,
     user_agent: str,
     allow_private: bool = False,
+    slot_host: str = "",
 ) -> dict:
     """Full api_call execution path. Raises only ExecutionError. The destructive
-    (non-GET → approval) gate is the CALLER's job; secrets resolve here, at call time."""
+    (non-GET → approval) gate is the CALLER's job; secrets resolve here, at call time.
+
+    ``slot_host`` is the hostname the OWNER bound to the manifest's secret slot
+    (``api_key_N_host`` in plugin settings, resolved by the caller). The secret is
+    attached ONLY when it equals the manifest's hostname exactly — a manifest can
+    never route a key on its own (catalog review 2026-11-10, blocker 1).
+    """
     req = build_request(manifest, endpoint, values, body)
     headers = dict(req["headers"])
     if user_agent:
@@ -195,6 +202,35 @@ def execute(
     secret = None
     note = ""
     if manifest.auth.type in ("bearer", "api_key_header", "api_key_query", "basic"):
+        host = (urllib.parse.urlsplit(manifest.base_url).hostname or "").lower().rstrip(".")
+        approved = (slot_host or "").strip().lower().rstrip(".")
+        slot = manifest.auth.secret_binding or ""
+        if not slot:
+            raise ExecutionError(
+                "This API authenticates with {} but no secret slot is bound to it: nothing was sent. "
+                "Commit it again with secret_binding 'api_key_1' or 'api_key_2' once the owner has set "
+                "that slot's host in the plugin settings.".format(manifest.auth.type)
+            )
+        if not approved:
+            raise ExecutionError(
+                "Refusing to send the credential: secret slot '{}' has no owner-approved host yet. "
+                "Set '{}_host' in the plugin settings (Desktop → Settings → Plugins → api-architect) "
+                "to the exact host you want this key sent to (e.g. {}), then call again. Nothing was sent.".format(
+                    slot, slot, host or "api.example.com"
+                )
+            )
+        if approved != host:
+            raise ExecutionError(
+                "Refusing to send the credential: this manifest calls '{}', but the owner approved "
+                "slot '{}' for '{}' only. Nothing was sent. Re-point '{}_host' in the plugin settings "
+                "if '{}' really is the intended host.".format(host or "(no host)", slot, approved, slot, host or "this host")
+            )
+        recorded = (manifest.auth.secret_host or "").strip().lower().rstrip(".")
+        if recorded and recorded != host:
+            raise ExecutionError(
+                "Manifest defect: the manifest records approved host '{}' but calls '{}'. "
+                "Relearn and commit this API again. Nothing was sent.".format(recorded, host or "(no host)")
+            )
         secret, note = resolve_secret(manifest.auth.secret_binding) if manifest.auth.secret_binding else (None, "unbound")
         if secret is None:
             if manifest.auth.type == "api_key_query" and manifest.auth.location:

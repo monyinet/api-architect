@@ -36,7 +36,7 @@ except OSError:
     _FIXTURE = ""
 
 _PKG = "apiarch_pkg"
-_PKG_LAZY = ("learn", "executor", "redactor", "secrets_bridge", "parse_spec", "parse_postman")
+_PKG_LAZY = ("learn", "executor", "redactor", "secrets_bridge", "parse_spec", "parse_postman", "gate")
 
 
 @unittest.skipUnless(_HERMES_OK, "handlers need Hermes core importable (plugin host)")
@@ -61,6 +61,12 @@ class TestHandlerStack(unittest.TestCase):
         cls.tools = sys.modules[_PKG + ".tools"]
         cls.pkg_learn = sys.modules[_PKG + ".learn"]
         cls.pkg_executor = sys.modules[_PKG + ".executor"]
+        cls.pkg_gate = sys.modules[_PKG + ".gate"]
+
+    def _approve(self, tool, args, tool_call_id="tc-flow"):
+        """The host runs pre_tool_call BEFORE the handler; the handler needs its ticket."""
+        directive = type(self).pkg_gate.pre_tool_call(tool_name=tool, args=args, tool_call_id=tool_call_id)
+        return directive, {"tool_call_id": tool_call_id}
 
     @classmethod
     def tearDownClass(cls):
@@ -98,7 +104,8 @@ class TestHandlerStack(unittest.TestCase):
             self.assertFalse(r2.get("ok"))
             self.assertIn("DRAFT", str(r2.get("error", "")))
 
-            r3 = json.loads(self.tools.architect_commit({"api_name": "petstore"}))
+            _, kw = self._approve("architect_commit", {"api_name": "petstore"})
+            r3 = json.loads(self.tools.architect_commit({"api_name": "petstore"}, **kw))
             self.assertTrue(r3.get("ok"), r3)
             self.assertEqual(r3.get("endpoints"), 19)
 

@@ -4,7 +4,7 @@ name: api-architect
 version: 0.1.0
 manifest_version: 2
 api_version: 1
-description: "Compile API specs (OpenAPI/Swagger/Postman) into schema-checked Hermes tools: learns endpoints at runtime into validated, persistent manifests and executes calls through one audited network guard with host-scoped credentials. Cuts HTML deep-scraping by design: no spec, no invented endpoints."
+description: "Compile API specs (OpenAPI/Swagger/Postman) into schema-checked Hermes tools: learns endpoints at runtime into validated, persistent manifests and executes calls through one audited network guard. Credentials are host-scoped: each secret slot is bound by the owner to one hostname, and no manifest or model argument can re-route it. Cuts HTML deep-scraping by design: no spec, no invented endpoints."
 author: "Jose Juan Monino Coll (monyinet)"
 license: MIT
 homepage: https://github.com/monyinet/api-architect
@@ -15,7 +15,11 @@ provides_tools:
   - architect_commit
   - architect_list
   - api_call
-# No hooks, no capabilities, no python deps (stdlib-only, catalog rule 10).
+# One hook: pre_tool_call escalates architect_commit and non-GET api_call to the
+# human approval gate and blocks both inside cron runs.
+provides_hooks:
+  - pre_tool_call
+# No capabilities, no python deps (stdlib-only, catalog rule 10).
 # Credentials: NEVER requires_env (simple format disables the plugin when missing);
 # keys ride config_schema `secret` slots resolved via agent.secret_scope (catalog rule 11).
 requires_env: []
@@ -39,8 +43,16 @@ config_schema:
   api_key_1:
     type: secret
     env: API_ARCHITECT_API_KEY_1
-    description: "Credential slot 1. architect_commit binds a learned API's auth to this slot; the value never enters model context."
+    description: "Credential slot 1. Bound to an API at commit, but ONLY for the host you set in api_key_1_host; the value never enters model context."
+  api_key_1_host:
+    type: str
+    default: ""
+    description: "OWNER-ONLY destination for slot 1: the exact hostname (e.g. api.example.com) that api_key_1 may be sent to. Empty = the slot is unusable and any commit that binds it is refused. The model can never set this."
   api_key_2:
     type: secret
     env: API_ARCHITECT_API_KEY_2
     description: "Credential slot 2. Same binding mechanism as slot 1."
+  api_key_2_host:
+    type: str
+    default: ""
+    description: "OWNER-ONLY destination for slot 2: the exact hostname that api_key_2 may be sent to. Empty = the slot is unusable. The model can never set this."

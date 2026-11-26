@@ -4,7 +4,10 @@ Contract rules (red-blue-plugin-pivot.md, 2026-11-05):
 1. Every Endpoint MUST carry Provenance; an endpoint without a doc source is
    not invented — it is dropped (anti-hallucination guarantee for the demo).
 2. Destructive is decided by METHOD, never by spec metadata (the spec can lie).
-3. Manifests persist secret *names* only (secret_binding), never values.
+3. Manifests persist secret *names* only (secret_binding) plus the hostname the
+   owner approved for that slot (secret_host) — never values. A manifest alone
+   cannot route a credential: the executor re-checks the host against the owner's
+   setting at call time.
 """
 from __future__ import annotations
 
@@ -79,6 +82,11 @@ class Auth:
     type: str = "none"  # none | bearer | api_key_header | api_key_query | basic
     location: str = ""  # header name (api_key_header) or query param name (api_key_query)
     secret_binding: str = ""  # api_key_1 | api_key_2 — the declared secret slot, set at commit. Name only.
+    # The hostname the OWNER approved for that slot at commit time (api_key_N_host
+    # in the plugin settings). Recorded so an audit of the manifest shows the
+    # credential's destination, and re-checked at call time against the owner's
+    # current setting — a manifest alone can never route a key.
+    secret_host: str = ""
 
     def valid(self) -> bool:
         if self.type not in _AUTH_TYPES:
@@ -137,7 +145,12 @@ class Digest:
             api_name=raw.get("api_name", ""),
             source_url=raw.get("source_url", ""),
             base_url=raw.get("base_url", ""),
-            auth=Auth(type=auth.get("type", "none"), location=auth.get("location", ""), secret_binding=auth.get("secret_binding", "")),
+            auth=Auth(
+                type=auth.get("type", "none"),
+                location=auth.get("location", ""),
+                secret_binding=auth.get("secret_binding", ""),
+                secret_host=auth.get("secret_host", ""),
+            ),
             detection=raw.get("detection", {"mode": "unknown", "spec_url": "", "confidence": 0.0}),
             endpoints=endpoints,
             generated_at=raw.get("generated_at", ""),

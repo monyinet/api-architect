@@ -39,13 +39,24 @@ def redlens_types_like_load():
     pkg.__path__ = [str(REPO)]
     sys.modules[pkg_name] = pkg
     mods = {}
-    for name in ("digest", "netguard", "redactor", "secrets_bridge", "executor", "learn", "parse_spec", "tools"):
+    for name in ("digest", "netguard", "redactor", "secrets_bridge", "executor", "learn", "parse_spec", "gate", "tools"):
         spec = importlib.util.spec_from_file_location(pkg_name + "." + name, REPO / (name + ".py"))
         mod = importlib.util.module_from_spec(spec)
         sys.modules[pkg_name + "." + name] = mod
         spec.loader.exec_module(mod)
         mods[name] = mod
     return mods
+
+
+def approve(mods, tool, args, tool_call_id="tc-approved"):
+    """Simulate the host dispatch: the pre_tool_call hook runs BEFORE the handler.
+
+    Returns ``(directive, kwargs)`` — the handler is then called with those
+    kwargs, so a test can never execute a gated action without the real hook
+    having cleared it (the handlers refuse otherwise, by design).
+    """
+    directive = mods["gate"].pre_tool_call(tool_name=tool, args=args, tool_call_id=tool_call_id)
+    return directive, {"tool_call_id": tool_call_id}
 
 
 class TestSmuggledIPv6(unittest.TestCase):  # red-lens A
@@ -102,7 +113,7 @@ class TestStrictConfirmTruthiness(unittest.TestCase):  # red-lens B/C
         sys.modules["rl_pkg"] = pkg
         import importlib.util
 
-        for name in ("digest", "netguard", "redactor", "secrets_bridge", "executor", "learn", "parse_spec", "tools"):
+        for name in ("digest", "netguard", "redactor", "secrets_bridge", "executor", "learn", "parse_spec", "gate", "tools"):
             spec = importlib.util.spec_from_file_location("rl_pkg." + name, REPO / (name + ".py"))
             mod = importlib.util.module_from_spec(spec)
             sys.modules["rl_pkg." + name] = mod
@@ -221,7 +232,10 @@ class TestForbiddenTransportHeaders(unittest.TestCase):  # red-lens J
         )
         with mock.patch.object(executor_mod, "resolve_secret", return_value=("TEST", "resolved")):
             with self.assertRaises(executor_mod.ExecutionError) as ctx:
-                executor_mod.execute(m, m.endpoints[0], {}, None, timeout_s=5, user_agent="ua")
+                executor_mod.execute(
+                    m, m.endpoints[0], {}, None, timeout_s=5, user_agent="ua",
+                    slot_host="api.example.com",  # the owner-approved host: reach the header check
+                )
         self.assertIn("transport-controlled", str(ctx.exception))
 
 
@@ -324,7 +338,7 @@ def types_like_load():
     pkg.__path__ = [str(REPO)]
     sys.modules[pkg_name] = pkg
     mods = {}
-    for name in ("digest", "netguard", "redactor", "secrets_bridge", "executor", "learn", "parse_spec", "tools"):
+    for name in ("digest", "netguard", "redactor", "secrets_bridge", "executor", "learn", "parse_spec", "gate", "tools"):
         spec = importlib.util.spec_from_file_location(pkg_name + "." + name, REPO / (name + ".py"))
         mod = importlib.util.module_from_spec(spec)
         sys.modules[pkg_name + "." + name] = mod
@@ -446,7 +460,8 @@ class TestSecretValuesInUrl(unittest.TestCase):  # F1: pass (a) gets REAL values
         with mock.patch.object(mods["learn"], "guarded_fetch", return_value=canned):
             first = json.loads(tools.architect_learn({"url": canned["url"], "api_name": "relearn"}))
             self.assertFalse(first.get("active_exists"))
-            commit = json.loads(tools.architect_commit({"api_name": "relearn"}))
+            _, kw = approve(mods, "architect_commit", {"api_name": "relearn"})
+            commit = json.loads(tools.architect_commit({"api_name": "relearn"}, **kw))
             self.assertTrue(commit.get("ok"), commit)
             draft_stem = first["draft_file"][: -len(".draft.json")]
             active_before = json.loads(__import__("pathlib").Path(draft_stem + ".json").read_text(encoding="utf-8"))
@@ -528,7 +543,16 @@ class TestSecretValuesInUrl(unittest.TestCase):  # F1: pass (a) gets REAL values
 
 
 @unittest.skipUnless(_HERMES_OK, "handler tests need Hermes core importable")
-class TestConfirmStringFalseNeverSends(unittest.TestCase):  # F3: gate on the REAL handler paths
+class TestConfirmStringFalseNeverSends(unittest.TestCase):  # F3 → review blocker 2
+    """The gate moved: no `confirm` argument authorizes a non-GET call.
+
+    Originally F3 (a string-false confirm must never execute a POST). The catalog
+    review then asked for `confirm` to stop being the gate at all, so the contract
+    is now stricter and this test pins it: every `confirm` value — including a
+    literal True — leaves the call unapproved, because approval comes from the
+    host's pre_tool_call gate (a human), never from the model's arguments.
+    """
+
     def _learn_and_commit(self, mods):
         tools, learn_mod = mods["tools"], mods["learn"]  # the package copy tools binds
 
@@ -541,29 +565,33 @@ class TestConfirmStringFalseNeverSends(unittest.TestCase):  # F3: gate on the RE
         with mock.patch.object(learn_mod, "guarded_fetch", return_value=canned):
             r = json.loads(tools.architect_learn({"url": canned["url"], "api_name": "petstore-conf"}))
         self.assertTrue(r.get("ok"), r)
-        c = json.loads(tools.architect_commit({"api_name": "petstore-conf"}))
+        _, kw = approve(mods, "architect_commit", {"api_name": "petstore-conf"})
+        c = json.loads(tools.architect_commit({"api_name": "petstore-conf"}, **kw))
         self.assertTrue(c.get("ok"), c)
 
-    def test_string_false_confirms_never_execute_post(self):
+    def test_no_confirm_value_authorizes_post(self):
         import tempfile
 
-        for candidate in ("false", "0", "no", "", "False"):
+        for candidate in ("false", "0", "no", "", "False", "true", "yes", "1", True):
             home = tempfile.mkdtemp(prefix="architect-conf-home-")
             self.addCleanup(shutil.rmtree, home, ignore_errors=True)
             os.environ["HERMES_HOME"] = home
             mods = redlens_types_like_load()
             tools = mods["tools"]
             self._learn_and_commit(mods)
-            r = json.loads(
-                tools.api_call(
-                    {
-                        "api_name": "petstore-conf",
-                        "endpoint": "addPet",
-                        "params": {"body": {"name": "DemoPet", "photoUrls": []}},
-                        "confirm": candidate,
-                    }
+            with mock.patch.object(
+                mods["executor"], "guarded_fetch", side_effect=AssertionError("network reached")
+            ):
+                r = json.loads(
+                    tools.api_call(
+                        {
+                            "api_name": "petstore-conf",
+                            "endpoint": "addPet",
+                            "params": {"body": {"name": "DemoPet", "photoUrls": []}},
+                            "confirm": candidate,
+                        }
+                    )
                 )
-            )
             self.assertTrue(r.get("needs_confirmation"), r)
             self.assertNotIn("status", r)  # nothing was sent to the network
 

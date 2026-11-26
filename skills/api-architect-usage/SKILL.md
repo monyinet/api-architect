@@ -18,7 +18,8 @@ gate: **drafts are NOT callable** — a human-visible review happens at commit.
    endpoint count and auth type. Check the draft's base_url and endpoints
    before committing.
 3. **Commit** — `architect_commit(api_name, secret_binding optional)` promotes
-   the draft to active. This is where the user chooses a credential slot
+   the draft to active. The host asks the user to approve it, and it never runs
+   inside a cron job. This is where the user chooses a credential slot
    (`api_key_1` / `api_key_2`, configured in the plugin settings) instead of
    pasting keys in the chat. Keys never enter model context.
 4. **Call** — `api_call(api_name, endpoint, params, raw_query_body optional)`.
@@ -32,10 +33,16 @@ gate: **drafts are NOT callable** — a human-visible review happens at commit.
   Re-learning an active API is the UPDATE path (learn → draft → review →
   `architect_commit` replaces it); the learn response flags it in-line when an
   active manifest already exists.
-- Non-GET endpoints are destructive: they require interactive approval and
-  never fire under unattended runs.
+- Non-GET endpoints are destructive: the host asks the user to approve each one,
+  they never fire under unattended runs, and there is no `confirm` argument to
+  pass — do not look for one. If a non-GET call comes back unapproved, tell the
+  user to approve it in that session (or to allow that host permanently at the
+  approval prompt if they want it repeatable).
 - Never paste API keys into the chat or into `params` — bind them via
-  `architect_commit(secret_binding=...)` and plugin settings.
+  `architect_commit(secret_binding=...)` and plugin settings. A binding only
+  works for the hostname the user pinned for that slot (`api_key_N_host`); if a
+  commit is refused because of the host, the fix is the user's to make in the
+  plugin settings, not something to work around.
 - Never call `raw_query_body` on a GET endpoint.
 - MVP scope (v0.1.0): OpenAPI 3 JSON first (Swagger 2 / Postman next); HTML
   documentation is only searched for a spec link — no spec, no endpoints.

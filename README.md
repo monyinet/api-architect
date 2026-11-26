@@ -4,9 +4,9 @@
 
 *unbrowse turns pages into text. api-architect compiles API specs* — OpenAPI /
 Swagger / Postman — *into schema-checked Hermes tools: validated calls through
-one audited network guard, host-scoped credentials that never touch model
-context, and manifests that survive the session. It doesn't read the
-documentation; it compiles it.*
+one audited network guard, credentials scoped to a host the owner pinned, and
+manifests that survive the session. It doesn't read the documentation; it
+compiles it.*
 
 Status: **work-in-progress for the Hermes Agent Plugin Hackathon (submission due 2026-11-11, 5PM EST).**
 
@@ -15,9 +15,9 @@ Status: **work-in-progress for the Hermes Agent Plugin Hackathon (submission due
 | Tool | What it does | State |
 |---|---|---|
 | `architect_learn` | Fetch a spec URL (OpenAPI 3 JSON / Swagger 2 / Postman v2.1), compile endpoints+params with per-endpoint provenance into a manifest | ✅ working |
-| `architect_commit` | Draft → active (human-visible review: base_url, auth binding, provenance) | ✅ working |
+| `architect_commit` | Draft → active (human-visible review + human approval; commits REPLACE an active manifest of the same slug) | ✅ working |
 | `architect_list` | Learned APIs, persistent across sessions | ✅ working |
-| `api_call` | Schema-checked execution; invalid params fail locally, never as server 400s | ✅ working |
+| `api_call` | Schema-checked execution; invalid params fail locally, never as server 400s; non-GET calls go through the human approval gate | ✅ working |
 
 ## Design commitments (disclosure — catalog rule 13)
 
@@ -25,13 +25,27 @@ Status: **work-in-progress for the Hermes Agent Plugin Hackathon (submission due
   Private networks (loopback, RFC 1918, link-local, ULA) are **blocked by
   default**; opt-in `allow_private_hosts` in settings. Requests carry
   `request_timeout_s` and response size caps; redirects are not followed at v0.
-- **Credentials:** only through Hermes secret routes — `config_schema` `secret`
-  slots (`api_key_1`/`api_key_2`) resolved via `agent.secret_scope` at call
-  time. Manifests store the slot *name*, never the value. No `.env`/`auth.json`
- /keychain access; no OAuth flows at v0.
-- **Destructive policy:** non-GET endpoints always require interactive
-  approval; under unattended runs (cron/gateway) they fail clean. The spec's
-  own metadata never authorizes anything (the spec can lie).
+- **Credentials are host-scoped by the OWNER, not by the model.** Each secret
+  slot has a companion setting the model can never write: `api_key_1_host` /
+  `api_key_2_host`, an exact hostname (e.g. `api.openweathermap.org`). A commit
+  that binds a slot is refused unless the manifest's hostname equals that
+  value exactly, and the call path re-checks it against the manifest's recorded
+  host before the secret leaves the store — so a poisoned spec
+  (`servers[0].url` pointing somewhere else, which is how a `learn → commit →
+  call` injection would exfiltrate a key) simply has nowhere to send it. If the
+  owner re-points a slot, every older manifest for the previous host stops
+  sending its credential. Slots resolve through Hermes secret routes
+  (`config_schema` type `secret` read via `agent.secret_scope` at call time);
+  manifests store the slot *name* and the approved *hostname*, never the value.
+  No `.env`/`auth.json`/keychain access; no OAuth flows at v0.
+- **Destructive policy — a human gate, not a flag.** The plugin registers a
+  `pre_tool_call` hook: `architect_commit` and every non-GET `api_call` are
+  escalated to Hermes' human approval gate (`{"action": "approve", ...}` with
+  the `<method> <host><path>` in the prompt), and both are **blocked inside cron
+  runs** via `ctx.current_cron_execution()`. There is no `confirm` argument to
+  set: the handlers refuse unless that hook cleared the exact call (and refuse
+  outright in cron), so the calling model cannot authorize its own write. The
+  spec's own metadata never authorizes anything (the spec can lie).
 - **No hallucinated endpoints:** every endpoint in a manifest carries
   provenance (where in the doc it was read). No spec found → `endpoints: []`
   plus an honest message.
@@ -53,10 +67,13 @@ planning vault (not published here).
 
 ## Test scope (honest)
 
-- `python -m unittest discover tests` — **249 tests**: 208 module tests (digest, parsers,
+- `python -m unittest discover tests` — **281 tests**: 208 module tests (digest, parsers,
   netguard, redactor, secrets_bridge) **+ the red-lens regression suite**
   (`tests/test_redlens_fixes.py`, from an external adversarial audit of this
-  code) + the handler-stack tests: pure stdlib, no network except loopback
+  code) **+ the catalog-review suite** (`tests/test_review_gates.py`: one class per
+  blocker of the 2026-11-10 maintainer review — host-scoped slots, the
+  `pre_tool_call` gate, cron refusal, commit-replaces-active, disclosure
+  alignment) + the handler-stack tests: pure stdlib, no network except loopback
   servers inside netguard's own tests.
 - `tests/test_handlers.py` runs the FULL handler stack (learn → draft refusal →
   commit → list → api_call) with a mocked network adapter, and **skips cleanly
@@ -77,10 +94,14 @@ planning vault (not published here).
 - **Compression:** never negotiated (`Accept-Encoding: identity` forced); the
   byte cap counts ordinary network bytes; a server that gzip-stamps anyway gets
   its data read opaquely (we do not decompress).
-- **Confirm semantics:** destructive (non-GET) calls need an explicit
-  `confirm: true` from the calling session. The confirm cannot be issued by
-  spec/doc content, but the calling model itself still decides — the tool call
-  stays visible in the session's tool trail.
+- **Approval grain and its limits:** the hook keys the `[a]lways` allowlist on
+  `api-architect:nonget:<host>` (calls) and `api-architect:commit:<slug>`
+  (commits) — permanently allowing one host's non-GET calls is a deliberate
+  owner choice, not a default. The hook's clearance for a single call is a
+  single-use, 3-minute ticket held in plugin memory; the handler refuses a
+  non-GET call or a commit it has no ticket for, so a dispatch path that skips
+  the hook cannot execute one either. Inside cron everything is refused before
+  the approval gate is even consulted, whatever `approvals.cron_mode` says.
 - **Numeric/IPv6-smuggled private addresses** (decimal/hex hosts, `::ffff:…`,
   NAT64/6to4/Teredo) ARE denied by the guard (tested).
 

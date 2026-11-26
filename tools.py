@@ -56,6 +56,35 @@ def _manifests_dir() -> Path:
     return plugin_data_dir(PLUGIN_ID) / "manifests"
 
 
+def _cron_execution():
+    """The cron run this call belongs to, else None (``ctx.current_cron_execution``).
+
+    Verified API: v0.22.0+ ``hermes_cli/plugins_context.py`` exposes it and the
+    scheduler binds ``cron.execution_identity.CronExecution`` for the fire. Reads
+    fail safe to None: the approval hook still fails closed on any non-interactive
+    path, so a missing attribute never turns into an unattended execution.
+    """
+    if _ctx is None:
+        return None
+    try:
+        return _ctx.current_cron_execution()
+    except Exception:
+        return None
+
+
+def _owner_slot_host(slot: str) -> str:
+    """The hostname the OWNER approved for a secret slot; '' when unset.
+
+    Read from plugin settings (``api_key_N_host``), a surface only the owner
+    writes: no tool argument and no manifest can set it, which is what keeps a
+    model-supplied ``secret_binding`` from routing a credential.
+    """
+    key = _sib("secrets_bridge").slot_host_key(slot) or ""
+    if not key:
+        return ""
+    return _sib("secrets_bridge").normalize_host(_config(key, ""))
+
+
 def _truthy(v) -> bool:
     """Strict boolean semantics (red-lens C): config values saved as strings and
     model arguments MUST NOT go through bool() truthiness — 'false'/"0"/"no"/""
@@ -100,26 +129,54 @@ def architect_list(args: dict, **kwargs) -> str:
 
 
 def architect_commit(args: dict, **kwargs) -> str:
-    """Promote slug.draft.json -> slug.json (atomic rename on the same volume).
+    """Promote slug.draft.json -> slug.json (atomic replace on the same volume).
 
     Validation runs BEFORE the rename: a draft that no longer parses stays a
-    draft with an actionable message."""
+    draft with an actionable message. An ACTIVE manifest for the same slug is
+    replaceable — re-learn is the documented update path (catalog review
+    2026-11-10, blocker 4) — because activation itself is gated by the plugin's
+    ``pre_tool_call`` approval hook and refused inside cron runs.
+
+    A credential slot is bound ONLY when the draft's hostname equals the host the
+    OWNER set for that slot (``api_key_1_host`` / ``api_key_2_host`` in the plugin
+    settings): the model names the slot, the owner owns the destination
+    (catalog review 2026-11-10, blocker 1).
+    """
     try:
         redact_message = _sib("redactor").redact_message
+        secrets_mod = _sib("secrets_bridge")
+        gate = _sib("gate")
+    except Exception as exc:  # a missing sibling degrades to JSON, never raises
+        return json.dumps(
+            {"ok": False, "error": "architect_commit failed: plugin modules unavailable: {}".format(str(exc)[:200])}
+        )
+    try:
         slug = digest_mod.slugify(str(args.get("api_name") or ""))
         if slug in ("", "api"):
             return json.dumps(
                 {"ok": False, "error": "Need a valid api_name (letters/digits). See architect_list."}
             )
+        cron = _cron_execution()
+        if cron is not None:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "Refused: architect_commit never runs inside a cron job ({}). The draft is still "
+                    "on disk — commit it from an interactive session.".format(gate.cron_label(cron)),
+                }
+            )
         d = _manifests_dir()
         draft = d / "{}.draft.json".format(slug)
         active = d / "{}.json".format(slug)
-        if active.exists():
-            return json.dumps({"ok": True, "already_active": slug})
         if not draft.exists():
             known = ",".join(sorted(p.stem.replace(".draft", "") for p in d.glob("*.json"))) or "none"
             return json.dumps(
-                {"ok": False, "error": "No draft manifest named '{}' (known: {}). Learn it first with architect_learn.".format(slug, known)}
+                {
+                    "ok": False,
+                    "error": "No draft manifest named '{}' (known: {}). Learn it first with architect_learn — "
+                    "for an API that is already active, learn it again: that new draft replaces the active "
+                    "manifest when you commit it.".format(slug, known),
+                }
             )
         parsed = digest_mod.Digest.from_json(draft.read_text(encoding="utf-8"))
         problems = []
@@ -130,19 +187,56 @@ def architect_commit(args: dict, **kwargs) -> str:
             if binding not in ("api_key_1", "api_key_2"):
                 problems.append("secret_binding must be 'api_key_1' or 'api_key_2' (both declared in plugin settings).")
             else:
-                parsed.auth.secret_binding = binding
+                manifest_host = secrets_mod.normalize_host(parsed.base_url)
+                owner_host = _owner_slot_host(binding)
+                if not owner_host:
+                    problems.append(
+                        "secret slot '{}' has no owner-approved host yet: set '{}_host' in the plugin settings "
+                        "(Desktop → Settings → Plugins → api-architect) to the exact host of this API first. "
+                        "The model cannot set it — that is the point.".format(binding, binding)
+                    )
+                elif not manifest_host:
+                    problems.append("the draft base_url '{}' has no hostname to check".format(parsed.base_url))
+                elif owner_host != manifest_host:
+                    problems.append(
+                        "this draft calls '{}' but slot '{}' is approved for '{}' only — no credential will ever "
+                        "be attached to '{}'. If '{}' is really the intended host, change '{}_host' in the plugin "
+                        "settings yourself.".format(
+                            manifest_host, binding, owner_host, manifest_host, manifest_host, binding
+                        )
+                    )
+                else:
+                    parsed.auth.secret_binding = binding
+                    parsed.auth.secret_host = manifest_host
         if problems:
             return json.dumps({"ok": False, "error": redact_message("commit refused: " + "; ".join(problems))})
+        extra_warnings = []
         if parsed.auth.secret_binding and parsed.auth.type in ("none",):
-            parsed.warnings.append("secret slot bound while auth.type is 'none' — the binding is stored but unused.")
+            extra_warnings.append("secret slot bound while auth.type is 'none' — the binding is stored but unused.")
+        # The human gate (pre_tool_call hook) must have cleared THIS commit: a
+        # model-set argument cannot stand in for it (blocker 2).
+        if not gate.consume_ticket("architect_commit", slug, "", kwargs.get("tool_call_id", "")):
+            return json.dumps(
+                {
+                    "ok": False,
+                    "needs_approval": True,
+                    "error": "Activation not approved: the plugin's human-approval gate (pre_tool_call hook) did "
+                    "not clear this call, so nothing was written. Commit from an interactive Hermes session; "
+                    "cron runs are refused by design.",
+                }
+            )
         payload = json.loads(draft.read_text(encoding="utf-8"))
         payload["state"] = "active"
         payload["auth"] = {
             "type": parsed.auth.type,
             "location": parsed.auth.location,
             "secret_binding": parsed.auth.secret_binding,
+            "secret_host": parsed.auth.secret_host,
         }
         payload["engine_version"] = parsed.engine_version
+        if extra_warnings:
+            payload["warnings"] = list(payload.get("warnings") or []) + extra_warnings
+        replaced = active.exists()
         tmp = d / "{}.committing.json".format(slug)
         # same two-pass hygiene as the draft write: what lands on disk must be
         # scrubbed even if the draft predates a later redactor rule (finding F2)
@@ -155,16 +249,23 @@ def architect_commit(args: dict, **kwargs) -> str:
             draft.unlink()
         except OSError:
             pass
-        return json.dumps(
-            {
-                "ok": True,
-                "slug": slug,
-                "state": "active",
-                "endpoints": len(parsed.endpoints),
-                "auth": {"type": parsed.auth.type, "secret_binding": parsed.auth.secret_binding},
-                "note": "Destructive (non-GET) endpoints require confirm; unattended runs fail clean.",
-            }
-        )
+        result = {
+            "ok": True,
+            "slug": slug,
+            "state": "active",
+            "endpoints": len(parsed.endpoints),
+            "auth": {"type": parsed.auth.type, "secret_binding": parsed.auth.secret_binding},
+            "note": "Non-GET endpoints ask the human for approval on every call; cron runs refuse them.",
+        }
+        if parsed.auth.secret_host:
+            result["auth"]["secret_host"] = parsed.auth.secret_host
+        if replaced:
+            result["replaced"] = True
+            result["note"] = (
+                "Replaced the previously active manifest for '{}' with this draft ({} endpoints). "
+                "Non-GET endpoints ask the human for approval on every call.".format(slug, len(parsed.endpoints))
+            )
+        return json.dumps(result)
     except Exception as exc:
         return json.dumps({"ok": False, "error": "architect_commit failed: {}".format(str(exc)[:200])})
 
@@ -260,12 +361,18 @@ def architect_learn(args: dict, **kwargs) -> str:
 
 
 def api_call(args: dict, **kwargs) -> str:
-    """Schema-checked execution over a COMMITTED manifest. Non-GET endpoints are
-    destructive: they need confirm=true in the SAME session (unattended runs
-    fail clean). Validation happens locally against the manifest."""
+    """Schema-checked execution over a COMMITTED manifest.
+
+    Non-GET endpoints are destructive and gated by the ``pre_tool_call`` approval
+    hook (see ``gate.py``): the handler refuses unless the hook cleared THIS exact
+    call, and refuses outright inside a cron execution — the model-set ``confirm``
+    flag that used to stand in for approval is gone (catalog review 2026-11-10,
+    blockers 2 and 3). Validation happens locally against the manifest.
+    """
     try:  # a missing sibling degrades to JSON: the handler contract is "never raise"
         executor_mod = _sib("executor")
         redact_message = _sib("redactor").redact_message
+        gate = _sib("gate")
     except Exception as exc:
         return json.dumps(
             {"ok": False, "error": "api_call failed: plugin modules unavailable: {}".format(str(exc)[:200])}
@@ -292,20 +399,42 @@ def api_call(args: dict, **kwargs) -> str:
             return json.dumps(
                 {"ok": False, "error": "Endpoint '{}' not in the manifest for '{}'.".format(redact_message(wanted), slug), "available": ids, "available_total": len(manifest.endpoints)}
             )
-        if ep.method != "GET" and not _truthy(args.get("confirm")):
-            return json.dumps(
-                {
-                    "ok": False,
-                    "needs_confirmation": True,
-                    "destructive": True,
-                    "method": ep.method,
-                    "endpoint": ep.method + " " + ep.path,
-                    "error": "Destructive endpoint ({}): nothing was sent. Confirm by repeating api_call with confirm: true in this interactive session.".format(ep.method),
-                }
-            )
+        if ep.method != "GET":
+            cron = _cron_execution()
+            if cron is not None:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "needs_confirmation": True,
+                        "destructive": True,
+                        "method": ep.method,
+                        "endpoint": ep.method + " " + ep.path,
+                        "error": "Refused: this is a cron run ({}). Non-GET calls never fire unattended — "
+                        "nothing was sent. Run it in an interactive session if it should happen.".format(
+                            gate.cron_label(cron)
+                        ),
+                    }
+                )
+            if not gate.consume_ticket(
+                "api_call", slug, ep.id or (ep.method + " " + ep.path), kwargs.get("tool_call_id", "")
+            ):
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "needs_confirmation": True,
+                        "needs_approval": True,
+                        "destructive": True,
+                        "method": ep.method,
+                        "endpoint": ep.method + " " + ep.path,
+                        "error": "Destructive endpoint ({}): nothing was sent. The plugin's human-approval "
+                        "hook (pre_tool_call) did not clear this call, and no argument can stand in for it — "
+                        "call it from an interactive Hermes session.".format(ep.method),
+                    }
+                )
         values = args.get("params") or {}
         body = args.get("raw_query_body")
         try:
+            slot_host = _owner_slot_host(manifest.auth.secret_binding) if manifest.auth.secret_binding else ""
             result = executor_mod.execute(
                 manifest,
                 ep,
@@ -314,6 +443,7 @@ def api_call(args: dict, **kwargs) -> str:
                 timeout_s=int(_config("request_timeout_s", 15) or 15),
                 user_agent=str(_config("user_agent", "") or ""),
                 allow_private=_truthy(_config("allow_private_hosts", False)),
+                slot_host=slot_host,
             )
         except executor_mod.ExecutionError as exc:
             return json.dumps({"ok": False, "error": redact_message(str(exc))}, ensure_ascii=False)

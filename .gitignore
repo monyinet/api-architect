@@ -1,1 +1,10 @@
-# IDEAS.md is an untracked scratch note (kept out of the reviewed tree on purpose)
+# IDEAS.md / IDEA.md are untracked scratch notes (kept out of the reviewed tree on purpose)
+IDEA.md
+IDEAS.md
+
+# Python bytecode and test caches
+__pycache__/
+*.py[cod]
+
+# Local test home created by the E2E driver
+.architect-test-home/

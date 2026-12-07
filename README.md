@@ -105,6 +105,21 @@ planning vault (not published here).
 - **Numeric/IPv6-smuggled private addresses** (decimal/hex hosts, `::ffff:…`,
   NAT64/6to4/Teredo) ARE denied by the guard (tested).
 
+## Acknowledgements
+
+- **@teknium1** (Nous Research) reviewed this plugin for the Hermes catalog twice. The
+  first review found that a secret slot could be pointed at any host; the second asked
+  for a human gate that the model cannot forge. Both shaped the plugin as it is now:
+  host-bound secret slots, a single-use clearance ticket behind `pre_tool_call`,
+  commits and non-GET calls refused inside cron, and a commit that replaces the active
+  manifest instead of failing on it. His review notes are answered one by one in
+  `docs/review-response-2026-11-26.md`.
+- The catalog maintainers for the submission rules and the review turnaround, and for
+  keeping them written down (`plugin-catalog/README.md`) instead of in folklore.
+- The **Hermes Agent** project for the plugin surface this is built on: `register_tool`,
+  `register_hook`, `ctx.llm`, `plugin_data_dir`/`plugin_db`, and the secret scope — the
+  plugin is the four tools and the gate; everything underneath is theirs.
+
 ## License
 
 MIT — © 2026 Jose Juan Moñino Coll (monyinet)

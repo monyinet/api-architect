@@ -1,5 +1,9 @@
 # api-architect
 
+[![Hermes plugin](https://img.shields.io/badge/Hermes-plugin-4B32C3)](https://github.com/NousResearch/hermes-agent)
+[![PR #149624](https://img.shields.io/badge/PR%20%23149624-merged-2ea44f)](https://github.com/NousResearch/hermes-agent/pull/149624)
+[![Tests](https://img.shields.io/badge/tests-281%20passing-2ea44f)](#tests)
+
 **Compile API specs into first-class Hermes tools.**
 
 *unbrowse turns pages into text. api-architect compiles API specs* — OpenAPI /
@@ -8,7 +12,10 @@ one audited network guard, credentials scoped to a host the owner pinned, and
 manifests that survive the session. It doesn't read the documentation; it
 compiles it.*
 
-Status: **work-in-progress for the Hermes Agent Plugin Hackathon (submission due 2026-11-11, 5PM EST).**
+Status: **shipped and in the Hermes plugin catalog** — submitted as
+[PR #149624](https://github.com/NousResearch/hermes-agent/pull/149624) (merged 2026-11-30,
+`1c78ccd`) and installed in Hermes v1.0.0, where the four tools below are live. 281 stdlib
+tests passing.
 
 ## Tools
 
